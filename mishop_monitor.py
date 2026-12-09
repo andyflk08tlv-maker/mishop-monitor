@@ -44,7 +44,7 @@ from urllib.error import HTTPError
 
 APP_NAME = "Mishop Monitor"
 EXE_NAME = "Mishop Monitor.exe"
-VERSION = "1.9.4.1"   # prueba en una PC; al pasar a main, 1.9.5
+VERSION = "1.9.5.2"   # prueba en una PC (mayor que la 1.9.5.1 publicada); al pasar a main, 1.9.6
 
 CONFIG_BASE = {
     "supabase_url": "https://dxokmvqqjfbxgqlhcire.supabase.co",
