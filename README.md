@@ -14,6 +14,18 @@ El trabajador la controla desde el iconito: Iniciar turno · Pausar… · Reanud
    para arrancar con Windows y se abre con `--instalador "<ruta>"` para leer el bloque y guardar el token
    en `%APPDATA%\MishopMonitor\config.json`.
 
+## Qué cuenta como actividad (desde 1.9.5)
+
+Una tecla, o un clic o la rueda del mouse si la pantalla cambió en serio. Mover el
+mouse no cuenta, ni los movimientos o clics que hace un programa. Nunca se guarda
+qué tecla se apretó. A los minutos de «Inactivo tras» (Monitoreo del CRM) sin nada
+de eso, la muestra va como inactiva. Detalle en `mishop_monitor.py`, «actividad real».
+
+**Probar antes de publicar a todos:** un cambio en una rama `claude/...` arma el
+instalador en el release `prueba` (`.github/workflows/prueba.yml`), que ninguna PC
+descarga sola. Se instala a mano en una PC que ya tenga el monitor y conserva su
+vínculo. Recién con la prueba bien se pasa a `main`.
+
 ## Cómo se arma el .exe
 
 Automático: cada cambio en `main` corre `.github/workflows/build.yml` en una máquina Windows de GitHub:
