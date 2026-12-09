@@ -1,0 +1,77 @@
+name: Armar Mishop Monitor de prueba (Windows)
+
+# PRUEBA: cada cambio en una rama claude/... arma el instalador igual que
+# build.yml, pero lo deja en el release «prueba» (prerelease) y SIN version.json:
+# las PC del equipo no lo ven ni se actualizan con él (siguen con «latest»).
+# Se instala a mano en UNA PC para probar antes de pasar el cambio a main:
+#   https://github.com/andyflk08tlv-maker/mishop-monitor/releases/download/prueba/MishopMonitorSetup.exe
+# Esa PC no vuelve atrás sola: la auto-actualización solo instala versiones
+# más nuevas que la suya.
+#
+# Pasos: PyInstaller en modo --onedir (carpeta con la app, no un .exe
+# autoextraíble: dispara muchas menos alarmas de antivirus) → Inno Setup arma
+# el instalador estándar (se instala por usuario, sin admin, con desinstalador).
+
+on:
+  push:
+    branches: ['claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pystray pillow pyinstaller
+
+      - name: Construir la app (carpeta)
+        run: >
+          python -m PyInstaller --onedir --noconsole --name "Mishop Monitor"
+          --icon icono.ico
+          --hidden-import pystray._win32
+          --distpath dist\MishopMonitor-build --workpath build
+          mishop_monitor.py
+
+      - name: Ordenar carpeta para el instalador
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\MishopMonitor | Out-Null
+          Copy-Item -Recurse -Force "dist\MishopMonitor-build\Mishop Monitor\*" dist\MishopMonitor\
+          if (!(Test-Path "dist\MishopMonitor\Mishop Monitor.exe")) { throw "No se generó la app" }
+
+      - name: Versión (desde mishop_monitor.py)
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path mishop_monitor.py -Pattern 'VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Versión $v"
+
+      - name: Armar el instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ steps.ver.outputs.version }} instalador.iss
+          if (!(Test-Path "dist\MishopMonitorSetup.exe")) { throw "No se generó el instalador" }
+          Get-Item dist\MishopMonitorSetup.exe | Select-Object Name, Length
+
+      - name: Publicar en el release "prueba"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: prueba
+          name: Mishop Monitor (prueba, no instalar en todas las PC)
+          body: "Versión de prueba armada desde la rama ${{ github.ref_name }} (${{ github.sha }}). Se instala a mano en una PC que ya tenga el monitor: conserva su vínculo con la cuenta."
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/MishopMonitorSetup.exe
