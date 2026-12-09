@@ -20,6 +20,11 @@ on:
 permissions:
   contents: write
 
+# Dos cambios seguidos: gana el último (no queda publicado un instalador viejo).
+concurrency:
+  group: prueba
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
