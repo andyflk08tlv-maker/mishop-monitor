@@ -12,10 +12,18 @@ Activo (verde) / En pausa (ámbar) / Turno terminado (gris).
 (Se conserva el modo antiguo: si el .exe se abre desde fuera de su carpeta de
 instalación y trae el bloque pegado, se instala solo en %LOCALAPPDATA%.)
 
-v1.9.5.1 (9-dic-2026): vuelve a medir como 1.9.4. La 1.9.5 (mover el mouse
-no cuenta) se publicó a todas las PC antes de probarla en una sola, y la
-revisión independiente encontró casos en que contaba inactivo a quien sí
-trabajaba. Se prueba primero aparte (release «prueba») y vuelve después.
+v1.9.6 (12-dic-2026): la medida de 1.9.5.2 pasa a todas las PC. Andy eligió
+probarla en todos por un par de horas (si mide mal, se vuelve a 1.9.5.1).
+
+v1.9.5 (9-dic-2026): mover el mouse ya no cuenta como trabajo. Andy: «¿y si
+el asesor mueve el mouse para no darnos cuenta de la inactividad?». Windows
+(GetLastInputInfo) cuenta igual mover el mouse que escribir, así que moverlo
+cada tanto, o un programa o aparatito que lo mueve, dejaba a la persona
+«activa». Ahora el tiempo sin trabajar se cuenta desde el último toque que es
+trabajo: una tecla, o un clic o la rueda si cambió algo en la pantalla justo
+donde se hizo. Las teclas que mandan los programas para «mantener activa» la
+PC (F15, bloqueos, modificadores solos) no cuentan. El
+cierre automático del turno sigue con cualquier toque. Ver «actividad real».
 
 v1.9.4 (9-nov-2026): el aviso «estoy vivo» va aparte. Hasta 1.9.3 todo iba
 en una sola fila (candado, límites, órdenes, estado, muestras, captura) y con
@@ -39,7 +47,7 @@ from urllib.error import HTTPError
 
 APP_NAME = "Mishop Monitor"
 EXE_NAME = "Mishop Monitor.exe"
-VERSION = "1.9.5.1"
+VERSION = "1.9.6"
 
 CONFIG_BASE = {
     "supabase_url": "https://dxokmvqqjfbxgqlhcire.supabase.co",
@@ -540,13 +548,394 @@ class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
 
 
+kernel32.GetTickCount.restype = wintypes.DWORD
+
+
 def segundos_inactivo():
+    """Desde el último toque de cualquier tipo (también mover el mouse).
+    v1.9.5: los ticks se restan como 32 bits. Antes, con la PC prendida entre
+    24,8 y 49,7 días seguidos, salía siempre 0 (y el turno no se cerraba solo)."""
     try:
         lii = LASTINPUTINFO(); lii.cbSize = ctypes.sizeof(lii)
         user32.GetLastInputInfo(ctypes.byref(lii))
-        return max(0.0, (kernel32.GetTickCount() - lii.dwTime) / 1000.0)
+        d = ctypes.c_int32((int(kernel32.GetTickCount()) - int(lii.dwTime)) & 0xFFFFFFFF).value
+        return max(0, d) / 1000.0   # un toque «del futuro» da 0, no 49 días
     except Exception:
         return 0.0
+
+
+# ------------------------------------------------- actividad real (v1.9.5)
+# Lo que cuenta como trabajo (Andy, 9-dic-2026: «¿y si el asesor mueve el mouse
+# para no darnos cuenta de la inactividad?», «¿y si hace clic por las puras?»):
+#   - una TECLA que escribe o mueve algo (se cuenta al soltarla: una tecla
+#     apretada con un peso cuenta una sola vez). No cuentan F13 a F24, Bloq
+#     Mayús, Bloq Num, Bloq Despl ni Shift, Ctrl, Alt o Windows solos: son las
+#     que mandan los programas y aparatitos para «mantener activa» la PC
+#     (Caffeine manda F15). Nunca se guarda qué tecla fue;
+#   - un CLIC o la RUEDA del mouse, solo si cambió algo en la pantalla justo
+#     donde se hizo (un recuadro de 400 x 300 alrededor del puntero; el «antes»
+#     es la última foto de ese recuadro, que se toma cada 0,3 s, y el «después»
+#     se mira a los 0,8, 2 y 4 s), o si cambió la ventana activa. Un clic donde
+#     no pasa nada no cuenta; marcar un pedido, abrir una ventanita o bajar una
+#     lista sí;
+#   - mover el mouse NUNCA cuenta.
+# La entrada sin dispositivo (la de un programa, pero también la del touchpad
+# de precisión de una laptop, AnyDesk o el teclado en pantalla) pasa por las
+# mismas reglas: no se descarta (revisión independiente del 9-dic-2026: el
+# touchpad llega así y una laptop habría quedado inactiva todo el día).
+# Se lee con Raw Input (WM_INPUT): Windows no lo corta por tiempo, a diferencia
+# de un gancho del mouse (revisión independiente del 9-dic-2026). El reloj es
+# time.monotonic(): no salta si cambia la hora de la PC.
+# El cierre automático del turno sigue con cualquier toque (segundos_inactivo):
+# lo que cambia es lo que se le manda al CRM como inactivo.
+# Si Raw Input no se puede poner, o deja de llegar mientras Windows sí ve
+# toques (más de 2 min), todo vuelve a contar como antes (cualquier toque) y
+# queda en el registro.
+WM_INPUT = 0x00FF
+RID_INPUT = 0x10000003
+RIM_TYPEMOUSE, RIM_TYPEKEYBOARD = 0, 1
+RIDEV_INPUTSINK = 0x00000100
+RI_KEY_BREAK = 0x01
+_BOTONES_Y_RUEDA = 0x0001 | 0x0004 | 0x0010 | 0x0040 | 0x0100 | 0x0400 | 0x0800
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000   # incluye ventanas en capas (globos, menús)
+# Teclas que no cuentan: F13-F24, bloqueos y modificadores solos.
+_TECLAS_QUE_NO_CUENTAN = set(range(0x7C, 0x88)) | {0x14, 0x90, 0x91, 0x10, 0x11, 0x12,
+                                                  0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C}
+ZONA_ANCHO, ZONA_ALTO = 400, 300
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", wintypes.USHORT), ("usUsage", wintypes.USHORT),
+                ("dwFlags", wintypes.DWORD), ("hwndTarget", wintypes.HWND)]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", wintypes.DWORD), ("dwSize", wintypes.DWORD),
+                ("hDevice", wintypes.HANDLE), ("wParam", wintypes.WPARAM)]
+
+
+class RAWMOUSE(ctypes.Structure):
+    # usFlags y después una unión de 4 bytes (alineada a 4): de ahí el relleno.
+    _fields_ = [("usFlags", wintypes.USHORT), ("_relleno", wintypes.USHORT),
+                ("usButtonFlags", wintypes.USHORT), ("usButtonData", wintypes.USHORT),
+                ("ulRawButtons", wintypes.ULONG), ("lLastX", wintypes.LONG), ("lLastY", wintypes.LONG),
+                ("ulExtraInformation", wintypes.ULONG)]
+
+
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [("MakeCode", wintypes.USHORT), ("Flags", wintypes.USHORT), ("Reserved", wintypes.USHORT),
+                ("VKey", wintypes.USHORT), ("Message", wintypes.UINT), ("ExtraInformation", wintypes.ULONG)]
+
+
+class _RAWDATOS(ctypes.Union):
+    _fields_ = [("mouse", RAWMOUSE), ("keyboard", RAWKEYBOARD)]
+
+
+class RAWINPUT(ctypes.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("data", _RAWDATOS)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", _WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON), ("hCursor", wintypes.HICON), ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HICON)]
+
+
+try:
+    gdi32 = ctypes.windll.gdi32
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    user32.DefWindowProcW.restype = _LRESULT
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.RegisterRawInputDevices.restype = wintypes.BOOL
+    user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+    user32.GetRawInputData.restype = wintypes.UINT
+    user32.GetRawInputData.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPVOID,
+                                       ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+    user32.GetDC.restype = wintypes.HDC
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                                wintypes.LPVOID, ctypes.c_void_p, wintypes.UINT]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+except Exception:
+    gdi32 = None
+
+_trabajo_lock = threading.Lock()
+_ultimo_trabajo = time.monotonic()   # último toque que es trabajo (reloj que no salta)
+_entrada_ok = False                  # Raw Input puesto: sin él se cuenta como antes
+_revision = None                     # (momento, caja, imagen de antes, ventana de antes, vueltas): un clic esperando
+_ultima_zona = None                  # (momento, caja, imagen): la última foto alrededor del puntero
+_ultimo_wm_input = time.monotonic()  # para el vigilante: si Raw Input deja de llegar
+_entrada_viva = True
+_revision_lock = threading.Lock()
+_wndproc_vivo = None                 # referencia viva al callback de la ventana
+_cuenta = {"teclas": 0, "teclas_no": 0, "clic_si": 0, "clic_no": 0, "sin_dispositivo": 0,
+           "inactivo_nuevo": 0, "inactivo_antes": 0}
+_avisado = set()
+
+
+def _avisar_una_vez_local(clave, msg):
+    if clave not in _avisado:
+        _avisado.add(clave)
+        log(msg)
+
+
+def _marcar_trabajo(momento):
+    global _ultimo_trabajo
+    with _trabajo_lock:
+        if momento > _ultimo_trabajo:
+            _ultimo_trabajo = momento
+
+
+def cambio_donde_hizo_clic(antes, despues, salto=24, minimo=120):
+    """Dos imágenes en color del mismo recuadro: ¿cambió algo de verdad?
+    Al menos `minimo` puntos con un salto de `salto` o más en algún color (en
+    gris, un estado que pasa de verde claro a naranja claro no se nota)."""
+    from PIL import ImageChops
+    if antes is None or despues is None or antes.size != despues.size:
+        return True   # si no se pudo mirar, el clic cuenta (a favor de la persona)
+    r, g, b = ImageChops.difference(antes.convert("RGB"), despues.convert("RGB")).split()
+    m = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    return m.point(lambda v: 255 if v >= salto else 0).histogram()[255] >= minimo
+
+
+def _foto_de_zona(x, y, ancho, alto):
+    """El recuadro de la pantalla (coordenadas de Windows), o None."""
+    if gdi32 is None:
+        return None
+    hdc = mem = bmp = viejo = None
+    try:
+        from PIL import Image
+        hdc = user32.GetDC(None)
+        mem = gdi32.CreateCompatibleDC(hdc)
+        bmp = gdi32.CreateCompatibleBitmap(hdc, ancho, alto)
+        viejo = gdi32.SelectObject(mem, bmp)
+        if not gdi32.BitBlt(mem, 0, 0, ancho, alto, hdc, x, y, SRCCOPY | CAPTUREBLT):
+            return None
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth, bmi.biHeight = ancho, -alto      # de arriba hacia abajo
+        bmi.biPlanes, bmi.biBitCount, bmi.biCompression = 1, 32, 0
+        buf = ctypes.create_string_buffer(ancho * alto * 4)
+        if gdi32.GetDIBits(mem, bmp, 0, alto, buf, ctypes.byref(bmi), 0) != alto:
+            return None
+        return Image.frombuffer("RGBX", (ancho, alto), buf.raw, "raw", "BGRX", 0, 1).convert("RGB")
+    except Exception as e:
+        _avisar_una_vez_local("foto_zona", "no se pudo mirar la zona del clic: %r" % (e,))
+        return None
+    finally:
+        try:
+            if mem and viejo: gdi32.SelectObject(mem, viejo)
+            if bmp: gdi32.DeleteObject(bmp)
+            if mem: gdi32.DeleteDC(mem)
+            if hdc: user32.ReleaseDC(None, hdc)
+        except Exception:
+            pass
+
+
+def _caja_del_puntero():
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return (pt.x - ZONA_ANCHO // 2, pt.y - ZONA_ALTO // 2, ZONA_ANCHO, ZONA_ALTO)
+
+
+def _ventana_de_ahora():
+    try:
+        return ventana_activa()
+    except Exception:
+        return None
+
+
+def _empezar_revision_de_clic():
+    """Al bajar un botón o mover la rueda: el «antes» es la última foto del
+    recuadro alrededor del puntero (bucle_clics la toma cada 0,3 s), así no
+    trae ya el efecto del clic. Una revisión a la vez."""
+    global _revision
+    ahora = time.monotonic()
+    with _revision_lock:
+        if _revision is not None:
+            return
+        z = _ultima_zona
+        caja = _caja_del_puntero()
+        if z is not None and ahora - z[0] <= 1.5 and abs(z[1][0] - caja[0]) <= 120 and abs(z[1][1] - caja[1]) <= 90:
+            caja, antes = z[1], z[2]      # la foto de recién, sin el efecto del clic
+        else:
+            antes = _foto_de_zona(*caja)  # el puntero se movió lejos: foto ahora
+        if antes is None:
+            _marcar_trabajo(ahora)        # sin poder mirar, el clic cuenta
+            return
+        _revision = (ahora, caja, antes, _ventana_de_ahora(), 0)
+
+
+_buf_entrada = ctypes.create_string_buffer(64)   # un solo buffer: el mouse manda cientos por segundo
+
+
+def _leer_entrada(lparam):
+    global _ultimo_wm_input
+    _ultimo_wm_input = time.monotonic()
+    tam = wintypes.UINT(ctypes.sizeof(_buf_entrada))
+    n = user32.GetRawInputData(lparam, RID_INPUT, _buf_entrada, ctypes.byref(tam), ctypes.sizeof(RAWINPUTHEADER))
+    if n == 0xFFFFFFFF or n == 0:
+        return
+    ri = ctypes.cast(_buf_entrada, ctypes.POINTER(RAWINPUT)).contents
+    if not ri.header.hDevice:
+        _cuenta["sin_dispositivo"] += 1   # programa, touchpad, AnyDesk: mismas reglas
+    if ri.header.dwType == RIM_TYPEKEYBOARD:
+        k = ri.data.keyboard
+        if k.Flags & RI_KEY_BREAK:
+            if k.VKey in _TECLAS_QUE_NO_CUENTAN:
+                _cuenta["teclas_no"] += 1
+            else:
+                _cuenta["teclas"] += 1
+                _marcar_trabajo(time.monotonic())
+    elif ri.header.dwType == RIM_TYPEMOUSE:
+        if ri.data.mouse.usButtonFlags & _BOTONES_Y_RUEDA:
+            _empezar_revision_de_clic()
+
+
+def _al_mensaje(hwnd, msg, wparam, lparam):
+    if msg == WM_INPUT:
+        try:
+            _leer_entrada(lparam)
+        except Exception as e:
+            _avisar_una_vez_local("wm_input", "WM_INPUT fallo: %r" % (e,))
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+def hilo_entrada_cruda():
+    """Una ventana invisible que recibe el teclado y el mouse (Raw Input)."""
+    global _entrada_ok, _wndproc_vivo
+    try:
+        _wndproc_vivo = _WNDPROC(_al_mensaje)
+        inst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = _wndproc_vivo
+        wc.hInstance = inst
+        wc.lpszClassName = "MishopMonitorEntrada"
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            log("Raw Input: no se pudo registrar la ventana; se cuenta como antes")
+            return
+        hwnd = user32.CreateWindowExW(0, "MishopMonitorEntrada", "", 0, 0, 0, 0, 0,
+                                      wintypes.HWND(-3), None, inst, None)   # HWND_MESSAGE
+        if not hwnd:
+            log("Raw Input: no se pudo crear la ventana; se cuenta como antes")
+            return
+        disp = (RAWINPUTDEVICE * 2)(RAWINPUTDEVICE(1, 2, RIDEV_INPUTSINK, hwnd),   # mouse
+                                    RAWINPUTDEVICE(1, 6, RIDEV_INPUTSINK, hwnd))   # teclado
+        if not user32.RegisterRawInputDevices(disp, 2, ctypes.sizeof(RAWINPUTDEVICE)):
+            log("Raw Input: no se pudo registrar; se cuenta como antes")
+            return
+        _entrada_ok = True
+        log("Raw Input listo")
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception as e:
+        log("Raw Input fallo: %r; se cuenta como antes" % (e,))
+    finally:
+        _entrada_ok = False
+
+
+def bucle_clics():
+    """Cada 0,3 s: la foto del recuadro alrededor del puntero (el «antes» del
+    próximo clic) y la revisión del clic pendiente a los 0,8, 2 y 4 s. Cada
+    30 s vigila que Raw Input siga llegando.
+    Cada 10 min deja en el registro qué se contó (para la prueba)."""
+    global _revision, _ultima_zona, _entrada_viva
+    ultimo_remoto = 0.0
+    ultimo_registro = time.monotonic()
+    while True:
+        time.sleep(0.3)
+        r = None
+        try:
+            ahora = time.monotonic()
+            if ahora - ultimo_remoto >= 30:
+                ultimo_remoto = ahora
+                # Vigilante: Windows ve toques (último minuto) pero Raw Input no
+                # llega hace más de 2 min: se vuelve a contar como antes.
+                viva = not (_entrada_ok and segundos_inactivo() < 60 and ahora - _ultimo_wm_input > 120)
+                if viva != _entrada_viva:
+                    log("Raw Input %s" % ("volvió" if viva else "dejó de llegar: se cuenta como antes"))
+                    _entrada_viva = viva
+            with _revision_lock:
+                r = _revision
+            if r is not None:
+                t, caja, antes, ventana_antes, vueltas = r
+                espera = (0.8, 2.0, 4.0)[vueltas]
+                if ahora - t >= espera:
+                    despues = _foto_de_zona(*caja)
+                    cambio = cambio_donde_hizo_clic(antes, despues) or (
+                        ventana_antes is not None and _ventana_de_ahora() not in (None, ventana_antes))
+                    with _revision_lock:
+                        if cambio:
+                            _cuenta["clic_si"] += 1
+                            _marcar_trabajo(t)
+                            _revision = None
+                        elif vueltas >= 2:
+                            _cuenta["clic_no"] += 1
+                            _revision = None
+                        else:
+                            _revision = (t, caja, antes, ventana_antes, vueltas + 1)
+            else:
+                caja = _caja_del_puntero()
+                foto = _foto_de_zona(*caja)
+                if foto is not None:
+                    _ultima_zona = (time.monotonic(), caja, foto)
+            if ahora - ultimo_registro >= 600:
+                ultimo_registro = ahora
+                log("en 10 min: %(teclas)d teclas (%(teclas_no)d que no cuentan), %(clic_si)d clics con cambio, "
+                    "%(clic_no)d sin cambio, %(sin_dispositivo)d sin dispositivo; muestras inactivas "
+                    "%(inactivo_nuevo)d (antes %(inactivo_antes)d)" % _cuenta)
+                for k in _cuenta:
+                    _cuenta[k] = 0
+        except Exception as e:
+            log("clics fallo: %r" % (e,))
+            with _revision_lock:           # nunca queda trabada una revisión
+                if r is not None and _revision is r:
+                    _revision = None
+            time.sleep(5)
+
+
+def segundos_sin_trabajo():
+    """Lo que el monitor manda como `idle_seconds` desde 1.9.5. Sin Raw Input, como antes."""
+    if not _entrada_ok or not _entrada_viva:
+        return segundos_inactivo()
+    with _trabajo_lock:
+        u = _ultimo_trabajo
+    return max(0.0, time.monotonic() - u, segundos_inactivo())
 
 
 def ventana_activa():
@@ -760,7 +1149,7 @@ def leer_settings():
 
 def leer_limites():
     """Lee del CRM los límites que el dueño configuró para su empresa:
-    - idle_threshold_minutes: a los cuántos minutos sin mover mouse/teclado se marca "inactivo".
+    - idle_threshold_minutes: a los cuántos minutos sin trabajar (ver «actividad real») se marca "inactivo".
     - auto_end_idle_minutes: a los cuántos minutos de inactividad se cierra el turno solo.
     Si falla (sin conexión, versión vieja de la base, etc.), devuelve None y se usan los valores por defecto."""
     return _rpc_dict("get_monitor_limits", {"p_device_token": CFG["device_token"]}, LATIDO_TIMEOUT)
@@ -979,11 +1368,15 @@ def bucle_monitoreo():
                     _auto_terminado = False
                     mostrar_prompt_empezar()
                 time.sleep(2); continue
-            idle = segundos_inactivo()
-            # Cerrar el turno solo si lleva mucho rato sin actividad (no contar la noche
-            # ni cuando dejan la PC prendida). Al volver, se ofrece empezar de nuevo.
+            idle = segundos_sin_trabajo()
+            idle_windows = segundos_inactivo()
+            if idle >= _ajuste("idle_thr"): _cuenta["inactivo_nuevo"] += 1
+            if idle_windows >= _ajuste("idle_thr"): _cuenta["inactivo_antes"] += 1
+            # Cerrar el turno solo si lleva mucho rato sin tocar NADA (no contar la
+            # noche ni cuando dejan la PC prendida): con cualquier toque, como antes
+            # de 1.9.5. Al volver, se ofrece empezar de nuevo.
             auto_end = _ajuste("auto_end")
-            if idle >= auto_end:
+            if idle_windows >= auto_end:
                 log("fin de turno por inactividad (%d min)" % (auto_end // 60))
                 pausa_iniciar("fin_turno", "inactividad")
                 set_estado(Estado.APAGADO)
@@ -1122,6 +1515,7 @@ def set_estado(nuevo, motivo=""):
     if nuevo == Estado.ACTIVO:
         global _auto_terminado
         _auto_terminado = False
+        _marcar_trabajo(time.monotonic())   # empezar o reanudar es un clic de la persona
     if icono is not None:
         try:
             icono.icon = imagen_icono(); icono.title = titulo_estado(); icono.update_menu()
@@ -1195,7 +1589,8 @@ def correr_bandeja():
     )
     icono = pystray.Icon("mishop_monitor", icon=imagen_icono(), title=titulo_estado(), menu=MENU)
     # v1.9.4: cuatro hilos que no se esperan entre sí (ver bucle_latido).
-    for hilo in (bucle_latido, bucle_monitoreo, bucle_subidas, bucle_avisos):
+    # v1.9.5: el teclado y el mouse por Raw Input, y la revisión de clics (ver «actividad real»).
+    for hilo in (hilo_entrada_cruda, bucle_clics, bucle_latido, bucle_monitoreo, bucle_subidas, bucle_avisos):
         threading.Thread(target=hilo, daemon=True).start()
     icono.run()
 
