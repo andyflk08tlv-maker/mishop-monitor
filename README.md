@@ -16,10 +16,13 @@ El trabajador la controla desde el iconito: Iniciar turno · Pausar… · Reanud
 
 ## Qué cuenta como actividad (desde 1.9.5)
 
-Una tecla, o un clic o la rueda del mouse si la pantalla cambió en serio. Mover el
-mouse no cuenta, ni los movimientos o clics que hace un programa. Nunca se guarda
-qué tecla se apretó. A los minutos de «Inactivo tras» (Monitoreo del CRM) sin nada
-de eso, la muestra va como inactiva. Detalle en `mishop_monitor.py`, «actividad real».
+Una tecla que escribe o mueve algo, o un clic o la rueda del mouse si cambió algo en
+la pantalla justo donde se hizo (o la ventana activa). Mover el mouse no cuenta, ni
+F13-F24, los bloqueos o los modificadores solos (lo que mandan los programas para
+«mantener activa» la PC). Nunca se guarda qué tecla se apretó. A los minutos de «Inactivo tras»
+(Monitoreo del CRM) sin nada de eso, la muestra va como inactiva. El cierre
+automático del turno sigue con cualquier toque. Detalle en `mishop_monitor.py`,
+«actividad real».
 
 **Probar antes de publicar a todos:** un cambio en una rama `claude/...` arma el
 instalador en el release `prueba` (`.github/workflows/prueba.yml`), que ninguna PC
