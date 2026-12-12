@@ -24,6 +24,17 @@ F13-F24, los bloqueos o los modificadores solos (lo que mandan los programas par
 automático del turno sigue con cualquier toque. Detalle en `mishop_monitor.py`,
 «actividad real».
 
+## Programas y lo prohibido (desde 1.9.7)
+
+Solo con el turno Activo. Cada 5 min va al CRM qué programas tiene abiertos la
+persona (sin los de Windows) y, al empezar y cada 6 h, las extensiones de Chrome,
+Edge y Brave. El CRM devuelve la lista de prohibidas de la empresa (Monitoreo del
+equipo, «Clasificar apps»): si una está abierta, se le pide cerrarse, a los 5 s
+se fuerza y la persona ve «Tu empresa no permite …». Windows, lo de otra sesión y
+el propio monitor nunca se cierran; las extensiones solo se reportan. La lista
+queda guardada en `config.json` para seguir cerrando sin conexión. Detalle en
+`mishop_monitor.py`, «programas». El menú de pausas queda en Refrigerio y Reunión.
+
 **Probar antes de publicar a todos:** un cambio en una rama `claude/...` arma el
 instalador en el release `prueba` (`.github/workflows/prueba.yml`), que ninguna PC
 descarga sola. Se instala a mano en una PC que ya tenga el monitor y conserva su

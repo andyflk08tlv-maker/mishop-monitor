@@ -12,6 +12,17 @@ Activo (verde) / En pausa (ámbar) / Turno terminado (gris).
 (Se conserva el modo antiguo: si el .exe se abre desde fuera de su carpeta de
 instalación y trae el bloque pegado, se instala solo en %LOCALAPPDATA%.)
 
+v1.9.7 (12-dic-2026): programas, extensiones y lo prohibido. Andy: «se puede
+hacer que el monitor traquee los programas y extensiones que utiliza la pc?»,
+«tambien podemos cerrar programas?». Durante el turno (solo Activo), cada 5
+min se manda al CRM qué programas tiene abiertos la persona (sin los de
+Windows) y, al empezar y cada 6 h, las extensiones de Chrome, Edge y Brave.
+El CRM devuelve la lista de prohibidas de la empresa: si una está abierta, se
+le pide cerrarse, a los 5 s se fuerza, y la persona ve «Tu empresa no permite
+…». Windows y el propio monitor nunca se cierran. Las extensiones no se
+pueden cerrar: solo se reportan. Y el menú de pausas queda en Refrigerio y
+Reunión, como el CRM. Ver «programas».
+
 v1.9.6 (12-dic-2026): la medida de 1.9.5.2 pasa a todas las PC. Andy eligió
 probarla en todos por un par de horas (si mide mal, se vuelve a 1.9.5.1).
 
@@ -47,7 +58,7 @@ from urllib.error import HTTPError
 
 APP_NAME = "Mishop Monitor"
 EXE_NAME = "Mishop Monitor.exe"
-VERSION = "1.9.6"
+VERSION = "1.9.7"
 
 CONFIG_BASE = {
     "supabase_url": "https://dxokmvqqjfbxgqlhcire.supabase.co",
@@ -529,7 +540,9 @@ def bucle_actualizaciones():
 
 # ----------------------------------------------------------- monitoreo
 CFG = {}
-MOTIVOS = ["Refrigerio", "Almuerzo", "Reunión", "Trámite personal", "Otro…"]
+# v1.9.7: las mismas del CRM (Andy, 10-dic-2026: «en asistencia solo queda
+# refrigerio y reunión»). «Otro…» y su ventanita se fueron.
+MOTIVOS = ["Refrigerio", "Reunión"]
 
 
 class Estado:
@@ -1399,6 +1412,455 @@ def bucle_monitoreo():
         time.sleep(max(1.0, CFG["sample_interval_seconds"] - (time.time() - inicio)))
 
 
+# ------------------------------------------------------ programas (v1.9.7)
+# Andy, 12-dic-2026. Durante el turno (solo Activo):
+#  - cada 20 s se mira qué programas tiene abiertos la persona y, si uno está en
+#    la lista de prohibidas de su empresa, se le pide cerrarse (WM_CLOSE a sus
+#    ventanas); si a los 5 s sigue, se fuerza. La persona ve «Tu empresa no
+#    permite …» (una vez cada 10 min por programa);
+#  - cada 5 min se manda al CRM la lista de programas abiertos y lo cerrado
+#    (`/api/monitor/programas`); si falla, lo cerrado se guarda y va en el
+#    próximo. La respuesta trae la lista de prohibidas, que se guarda en
+#    config.json para seguir cerrando sin conexión;
+#  - al empezar y cada 6 h, las extensiones de Chrome, Edge y Brave (nombre,
+#    navegador, prendida). Una extensión no se puede cerrar: solo se reporta.
+# Nunca se toca lo que vive en la carpeta de Windows, lo de otra sesión, el
+# propio monitor ni la lista PROTEGIDOS (la misma del CRM,
+# `programas-prohibidos.ts`). La clave y la comparación son las del CRM.
+
+PROTEGIDOS = {
+    "explorer", "svchost", "csrss", "winlogon", "wininit", "lsass", "services",
+    "smss", "system", "dwm", "taskmgr", "ctfmon", "sihost", "runtimebroker",
+    "searchhost", "startmenuexperiencehost", "shellexperiencehost",
+    "fontdrvhost", "conhost", "mishopmonitor",
+}
+# Lo que se usa para trabajar y NUNCA se cierra, aunque llegue en la lista (la
+# misma `NUNCA_SE_PROHIBEN` del CRM; se compara en las dos direcciones). Estos
+# sí se reportan.
+NUNCA_SE_PROHIBEN = ("chrome", "msedge", "msedgewebview2", "firefox", "brave", "opera",
+                     "vivaldi", "google", "microsoft", "whatsapp", "mishop", "lucidbot")
+# Ayudantes que no dicen nada a quien mira (viven fuera de Windows).
+RUIDO = {"msedgewebview2", "crashpadhandler", "nvcontainer", "nvdisplaycontainer"}
+PROGRAMAS_MIRAR_CADA = 20
+PROGRAMAS_REPORTAR_CADA = 300
+EXTENSIONES_CADA = 6 * 3600
+AVISO_CADA = 600
+
+_prohibidas = []          # [{"nombre": str, "claves": [str]}], de la respuesta del CRM
+_cerrados_pendientes = [] # [{"exe", "nombre", "at"}] por mandar
+_programas_lock = threading.Lock()
+_avisado_cierre = {}      # clave -> time.time() del último aviso
+_descripciones = {}       # ruta -> nombre del programa (FileDescription)
+
+
+def _clave(nombre):
+    import unicodedata
+    t = (nombre or "").strip().lower()
+    if t.endswith(".exe"):
+        t = t[:-4]
+    t = "".join(c for c in unicodedata.normalize("NFD", t) if not unicodedata.combining(c))
+    return "".join(c for c in t if ("a" <= c <= "z") or ("0" <= c <= "9"))
+
+
+def _coincide(clave, claves):
+    if not clave:
+        return False
+    for c in claves or ():
+        if c and (clave == c or (len(c) >= 6 and clave.startswith(c))):
+            return True
+    return False
+
+
+def _protegido(nombre):
+    k = _clave(nombre)
+    return k in PROTEGIDOS or k.startswith("mishopmonitor")
+
+
+def _se_puede_prohibir(nombre):
+    k = _clave(nombre)
+    if not k or _protegido(nombre) or k in RUIDO:
+        return False
+    return not any(k.startswith(n) or (len(k) >= 3 and n.startswith(k)) for n in NUNCA_SE_PROHIBEN)
+
+
+def _lista_limpia(lista):
+    """Solo las claves que se pueden prohibir: así ninguna toca al navegador,
+    a WhatsApp ni al CRM, venga de donde venga la lista (CRM o config.json)."""
+    limpia = []
+    for p in lista or []:
+        if not isinstance(p, dict):
+            continue
+        claves = [c for c in (p.get("claves") or []) if isinstance(c, str) and c and _se_puede_prohibir(c)]
+        if claves:
+            limpia.append({"nombre": str(p.get("nombre") or claves[0])[:80], "claves": claves})
+    return limpia
+
+
+def _prohibida_de(exe, nombre=""):
+    """La de la lista que coincide con este programa, o None. Contra el exe vale
+    «empieza con» (claves de 6 letras o más); contra el nombre que muestra
+    Windows, solo igual (revisión del 12-dic: «google» atrapaba «Google Drive»).
+    La lista ya viene limpia (`_lista_limpia`); al que corre solo se le mira
+    que no sea de Windows ni el monitor: renombrar un programa a chrome_helper
+    no lo salva (2.ª revisión)."""
+    if _protegido(exe):
+        return None
+    k1, k2 = _clave(exe), _clave(nombre)
+    for p in list(_prohibidas):
+        claves = [c for c in (p.get("claves") or []) if isinstance(c, str) and c]
+        if _coincide(k1, claves) or (k2 and k2 in claves):
+            return p
+    return None
+
+
+# Funciones de Windows con sus tipos (los identificadores son de 64 bits) y el
+# último error, en instancias propias: no cambian las que usa el resto.
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32.OpenProcess.restype = wintypes.HANDLE
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.restype = wintypes.BOOL
+_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+_k32.ProcessIdToSessionId.restype = wintypes.BOOL
+_k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_k32.WaitForSingleObject.restype = wintypes.DWORD
+_k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+_k32.TerminateProcess.restype = wintypes.BOOL
+_k32.Process32FirstW.restype = wintypes.BOOL
+_k32.Process32NextW.restype = wintypes.BOOL
+_u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_u32.PostMessageW.restype = wintypes.BOOL
+_INVALIDO = wintypes.HANDLE(-1).value
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+_k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
+
+def _ruta_del_proceso(pid):
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024); size = wintypes.DWORD(1024)
+        if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value or ""
+        return ""
+    finally:
+        _k32.CloseHandle(h)
+
+
+def _descripcion(ruta):
+    """El nombre que muestra Windows (FileDescription), o «» si no tiene."""
+    if ruta in _descripciones:
+        return _descripciones[ruta]
+    nombre = ""
+    try:
+        ver = ctypes.windll.version
+        n = ver.GetFileVersionInfoSizeW(ruta, None)
+        if n:
+            datos = ctypes.create_string_buffer(n)
+            if ver.GetFileVersionInfoW(ruta, 0, n, datos):
+                p = ctypes.c_void_p(); largo = wintypes.UINT()
+                if ver.VerQueryValueW(datos, "\\VarFileInfo\\Translation", ctypes.byref(p), ctypes.byref(largo)) and largo.value >= 4:
+                    lang, cp = ctypes.cast(p, ctypes.POINTER(ctypes.c_ushort * 2)).contents
+                    sub = "\\StringFileInfo\\%04x%04x\\FileDescription" % (lang, cp)
+                    if ver.VerQueryValueW(datos, sub, ctypes.byref(p), ctypes.byref(largo)) and largo.value:
+                        nombre = ctypes.wstring_at(p, largo.value).strip("\x00 ").strip()
+    except Exception:
+        nombre = ""
+    _descripciones[ruta] = nombre[:80]
+    return _descripciones[ruta]
+
+
+def _procesos_de_la_persona():
+    """[(pid, exe, ruta)] de la sesión de esta persona, sin lo de Windows ni el monitor."""
+    propios = []
+    windir = (os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "C:\\Windows").lower().rstrip("\\") + "\\"
+    mi_pid = os.getpid()
+    mi_sesion = wintypes.DWORD()
+    _k32.ProcessIdToSessionId(mi_pid, ctypes.byref(mi_sesion))
+    snap = _k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == _INVALIDO:
+        return propios
+    try:
+        e = PROCESSENTRY32W(); e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = _k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            pid = e.th32ProcessID
+            if pid and pid != mi_pid:
+                sesion = wintypes.DWORD()
+                if _k32.ProcessIdToSessionId(pid, ctypes.byref(sesion)) and sesion.value == mi_sesion.value:
+                    ruta = _ruta_del_proceso(pid)
+                    exe = os.path.basename(ruta) if ruta else e.szExeFile
+                    if ruta and not ruta.lower().startswith(windir) and not _protegido(exe):
+                        propios.append((pid, exe, ruta))
+            ok = _k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        _k32.CloseHandle(snap)
+    return propios
+
+
+_EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def _ruta_de_handle(h):
+    buf = ctypes.create_unicode_buffer(1024); size = wintypes.DWORD(1024)
+    if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+        return buf.value or ""
+    return ""
+
+
+def _cerrar_todos(objetivos):
+    """`objetivos`: {pid: ruta}. Abre cada uno ANTES de tocarlo y comprueba que
+    sigue siendo ese programa (2.ª revisión: si cerró y Windows le dio el número
+    a otro, se mataba al equivocado; con el identificador abierto, el número no
+    se reusa). Pide cerrarse a sus ventanas, espera 5 s una sola vez y fuerza a
+    los que siguen. Devuelve los pid que ya no están."""
+    abiertos = {}
+    for pid, ruta in objetivos.items():
+        h = _k32.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)  # TERMINATE | SYNCHRONIZE | QUERY_LIMITED
+        if not h:
+            continue
+        if (_ruta_de_handle(h) or "").lower() != (ruta or "").lower():
+            _k32.CloseHandle(h)
+            continue
+        abiertos[pid] = h
+    if not abiertos:
+        return set()
+    pids = set(abiertos)
+    vivo = lambda pid: _k32.WaitForSingleObject(abiertos[pid], 0) == 0x102  # WAIT_TIMEOUT: sigue
+    def _cada(hwnd, _):
+        p = wintypes.DWORD()
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value in pids:
+            _u32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        return True
+    try:
+        user32.EnumWindows(_EnumWindowsProc(_cada), 0)
+    except Exception:
+        pass
+    try:
+        for _ in range(10):
+            if not any(vivo(p) for p in pids):
+                break
+            time.sleep(0.5)
+        for pid in pids:
+            if vivo(pid):
+                _k32.TerminateProcess(abiertos[pid], 1)
+                _k32.WaitForSingleObject(abiertos[pid], 3000)
+        return {p for p in pids if not vivo(p)}
+    finally:
+        for h in abiertos.values():
+            _k32.CloseHandle(h)
+
+
+def _avisar_cierre(clave, nombre):
+    ahora = time.time()
+    if ahora - _avisado_cierre.get(clave, 0) < AVISO_CADA:
+        return
+    _avisado_cierre[clave] = ahora
+    msg = "Tu empresa no permite «%s» durante el turno. Se cerró." % nombre
+    try:
+        if icono is not None and hasattr(icono, "notify"):
+            icono.notify(msg, APP_NAME)
+    except Exception:
+        pass
+
+
+def _extensiones_en(navegador, user_data):
+    """Las extensiones de un navegador (todas sus cuentas), leyendo sus archivos."""
+    vistas, lista = set(), []
+    try:
+        perfiles = [d for d in os.listdir(user_data) if d == "Default" or d.startswith("Profile ")]
+    except Exception:
+        return lista
+    for perfil in perfiles:
+        base = os.path.join(user_data, perfil)
+        ajustes = {}
+        for archivo in ("Preferences", "Secure Preferences"):
+            try:
+                with open(os.path.join(base, archivo), encoding="utf-8") as f:
+                    ajustes.update(((json.load(f).get("extensions") or {}).get("settings") or {}))
+            except Exception:
+                pass
+        carpeta = os.path.join(base, "Extensions")
+        try:
+            ids = os.listdir(carpeta)
+        except Exception:
+            continue
+        for ext_id in ids:
+            try:
+                versiones = sorted(os.listdir(os.path.join(carpeta, ext_id)))
+                if not versiones:
+                    continue
+                raiz = os.path.join(carpeta, ext_id, versiones[-1])
+                with open(os.path.join(raiz, "manifest.json"), encoding="utf-8-sig") as f:
+                    m = json.load(f)
+                if "theme" in m:
+                    continue
+                nombre = str(m.get("name") or "")
+                if nombre.startswith("__MSG_") and nombre.endswith("__"):
+                    llave = nombre[6:-2].lower()
+                    loc = m.get("default_locale") or "en"
+                    for idioma in ("es", "es_419", loc):
+                        try:
+                            with open(os.path.join(raiz, "_locales", idioma, "messages.json"), encoding="utf-8-sig") as f:
+                                mensajes = {k.lower(): v for k, v in json.load(f).items()}
+                            if llave in mensajes:
+                                nombre = str(mensajes[llave].get("message") or "")
+                                break
+                        except Exception:
+                            pass
+                nombre = nombre.strip()[:80]
+                if not nombre or nombre.startswith("__MSG_"):
+                    continue
+                a = ajustes.get(ext_id) or {}
+                razones = a.get("disable_reasons")
+                apagada = bool(razones) if isinstance(razones, (list, int)) else False
+                if a.get("state") == 0:
+                    apagada = True
+                llave_vista = (navegador, _clave(nombre))
+                if llave_vista in vistas:
+                    continue
+                vistas.add(llave_vista)
+                lista.append({"nombre": nombre, "navegador": navegador, "prendida": not apagada})
+            except Exception:
+                continue
+    return lista
+
+
+def _extensiones():
+    local = os.environ.get("LOCALAPPDATA") or ""
+    todas = []
+    for navegador, partes in (("Chrome", ("Google", "Chrome", "User Data")),
+                              ("Edge", ("Microsoft", "Edge", "User Data")),
+                              ("Brave", ("BraveSoftware", "Brave-Browser", "User Data"))):
+        if local:
+            todas.extend(_extensiones_en(navegador, os.path.join(local, *partes)))
+    return todas[:200]
+
+
+def _cargar_prohibidas_guardadas():
+    global _prohibidas
+    try:
+        guardadas = leer_config_guardada().get("prohibidas")
+        if isinstance(guardadas, list):
+            _prohibidas = _lista_limpia(guardadas)
+    except Exception:
+        pass
+
+
+def _reportar_programas(intervalo_s, procesos, con_extensiones):
+    """Manda el reporte. True si el CRM lo guardó (y trae la lista nueva)."""
+    global _prohibidas
+    vistos, programas = set(), []
+    for _, exe, ruta in procesos:
+        k = _clave(exe)
+        if not k or k in vistos or k in RUIDO:
+            continue
+        vistos.add(k)
+        programas.append({"exe": exe, "nombre": _descripcion(ruta)})
+    with _programas_lock:
+        cerrados = list(_cerrados_pendientes[:100])
+    cuerpo = {"p_device_token": CFG["device_token"], "intervalo_s": int(intervalo_s),
+              "programas": programas[:200], "cerrados": cerrados}
+    if con_extensiones:
+        cuerpo["extensiones"] = _extensiones()
+    try:
+        req = urlrequest.Request(CFG["crm_url"].rstrip("/") + "/api/monitor/programas",
+                                 data=json.dumps(cuerpo).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "MishopMonitor/%s" % VERSION})
+        with urlrequest.urlopen(req, timeout=20) as resp:
+            if not (200 <= resp.status < 300):
+                return False
+            r = _leer_json(resp)
+    except Exception as e:
+        _avisar_una_vez("programas", "programas fallo: %r" % (e,))
+        return False
+    _fallas_avisadas.discard("programas")
+    if not isinstance(r, dict) or not r.get("ok"):
+        return False
+    with _programas_lock:
+        del _cerrados_pendientes[:len(cerrados)]
+    nuevas = r.get("prohibidas")
+    if isinstance(nuevas, list):
+        nuevas = _lista_limpia(nuevas)
+        if nuevas != _prohibidas:
+            _prohibidas = nuevas
+            try:
+                guardar_config({"prohibidas": nuevas})
+            except Exception:
+                pass
+    return True
+
+
+def bucle_programas():
+    """Mira cada 20 s, reporta cada 5 min, extensiones al empezar y cada 6 h."""
+    _cargar_prohibidas_guardadas()
+    ultimo_reporte = None      # time.time() del último reporte guardado
+    ultima_extension = 0.0
+    proximo_reporte = 0.0
+    while True:
+        time.sleep(PROGRAMAS_MIRAR_CADA)
+        try:
+            with _lock:
+                activo = (estado == Estado.ACTIVO)
+            if not activo or not _tengo_equipo:
+                ultimo_reporte = None  # lo de fuera del turno no suma
+                continue
+            procesos = _procesos_de_la_persona()
+            objetivos = {}
+            for pid, exe, ruta in procesos:
+                p = _prohibida_de(exe, _descripcion(ruta))
+                if p:
+                    objetivos[pid] = (exe, str(p.get("nombre") or exe), ruta)
+            cerrados_ahora = _cerrar_todos({pid: o[2] for pid, o in objetivos.items()}) if objetivos else set()
+            ya = set()
+            for pid in cerrados_ahora:
+                exe, nombre, _ = objetivos[pid]
+                k = _clave(exe)
+                if k in ya:  # un programa con varios procesos es un cierre
+                    continue
+                ya.add(k)
+                log("cerrado por prohibido: %s" % exe)
+                with _programas_lock:
+                    if len(_cerrados_pendientes) < 500:
+                        _cerrados_pendientes.append({"exe": exe, "nombre": nombre,
+                                                     "at": datetime.now(timezone.utc).isoformat()})
+                _avisar_cierre(k, nombre)
+            ahora = time.time()
+            if ahora >= proximo_reporte:
+                intervalo = 0 if ultimo_reporte is None else ahora - ultimo_reporte
+                con_ext = ahora - ultima_extension >= EXTENSIONES_CADA
+                # Lo que no se pudo cerrar se reporta igual: el CRM lo marca en rojo.
+                vivos = [x for x in procesos if x[0] not in cerrados_ahora]
+                if _reportar_programas(intervalo, vivos, con_ext):
+                    ultimo_reporte = ahora
+                    if con_ext:
+                        ultima_extension = ahora
+                    proximo_reporte = ahora + PROGRAMAS_REPORTAR_CADA
+                else:
+                    proximo_reporte = ahora + 60
+        except Exception as e:
+            log("programas fallo: %r" % (e,))
+
+
 # ------------------------------------------------------------- bandeja
 COLORES = {Estado.ACTIVO: (18, 161, 80), Estado.PAUSA: (224, 160, 32), Estado.APAGADO: (150, 150, 140)}
 icono = None
@@ -1529,31 +1991,13 @@ def set_estado(nuevo, motivo=""):
         pass
 
 
-def pedir_motivo_libre():
-    """'Otro…': ventanita para escribir el motivo."""
-    try:
-        import tkinter as tk
-        from tkinter import simpledialog
-        root = tk.Tk(); root.withdraw()
-        try: root.attributes("-topmost", True)
-        except Exception: pass
-        r = simpledialog.askstring(APP_NAME, "¿Motivo de la pausa?", parent=root)
-        root.destroy()
-        return (r or "").strip()
-    except Exception:
-        return ""
-
-
 def accion_iniciar(icon, item): pausa_terminar(); set_estado(Estado.ACTIVO)
 def accion_reanudar(icon, item): pausa_terminar(); set_estado(Estado.ACTIVO)
 
 
 def accion_pausar_motivo(motivo):
     def _h(icon, item):
-        m = motivo
-        if motivo.startswith("Otro"):
-            m = pedir_motivo_libre() or "Otro"
-        pausa_iniciar("pausa", m); set_estado(Estado.PAUSA, m)
+        pausa_iniciar("pausa", motivo); set_estado(Estado.PAUSA, motivo)
     return _h
 
 
@@ -1590,7 +2034,8 @@ def correr_bandeja():
     icono = pystray.Icon("mishop_monitor", icon=imagen_icono(), title=titulo_estado(), menu=MENU)
     # v1.9.4: cuatro hilos que no se esperan entre sí (ver bucle_latido).
     # v1.9.5: el teclado y el mouse por Raw Input, y la revisión de clics (ver «actividad real»).
-    for hilo in (hilo_entrada_cruda, bucle_clics, bucle_latido, bucle_monitoreo, bucle_subidas, bucle_avisos):
+    # v1.9.7: los programas y lo prohibido, en su propio hilo (ver «programas»).
+    for hilo in (hilo_entrada_cruda, bucle_clics, bucle_latido, bucle_monitoreo, bucle_subidas, bucle_avisos, bucle_programas):
         threading.Thread(target=hilo, daemon=True).start()
     icono.run()
 
