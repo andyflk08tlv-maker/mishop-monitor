@@ -12,6 +12,9 @@ Activo (verde) / En pausa (ámbar) / Turno terminado (gris).
 (Se conserva el modo antiguo: si el .exe se abre desde fuera de su carpeta de
 instalación y trae el bloque pegado, se instala solo en %LOCALAPPDATA%.)
 
+v1.9.6 (12-dic-2026): la medida de 1.9.5.2 pasa a todas las PC. Andy eligió
+probarla en todos por un par de horas (si mide mal, se vuelve a 1.9.5.1).
+
 v1.9.5 (9-dic-2026): mover el mouse ya no cuenta como trabajo. Andy: «¿y si
 el asesor mueve el mouse para no darnos cuenta de la inactividad?». Windows
 (GetLastInputInfo) cuenta igual mover el mouse que escribir, así que moverlo
@@ -44,7 +47,7 @@ from urllib.error import HTTPError
 
 APP_NAME = "Mishop Monitor"
 EXE_NAME = "Mishop Monitor.exe"
-VERSION = "1.9.5.2"   # prueba en una PC (mayor que la 1.9.5.1 publicada); al pasar a main, 1.9.6
+VERSION = "1.9.6"
 
 CONFIG_BASE = {
     "supabase_url": "https://dxokmvqqjfbxgqlhcire.supabase.co",
